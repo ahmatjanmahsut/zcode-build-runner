@@ -1,0 +1,237 @@
+name: remote-build
+run-name: "remote-build ${{ inputs.job_id }} ${{ inputs.target_repo }}"
+
+# Generic remote build workflow used by the ZCode github-actions-build plugin.
+# Dispatched by the plugin with workflow_dispatch inputs only; do not edit by hand
+# in the builder repository (the plugin keeps this file in sync from its template).
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Correlation id from the ZCode github-actions-build plugin
+        required: true
+        type: string
+      target_repo:
+        description: GitHub repository to build (owner/name)
+        required: true
+        type: string
+      target_ref:
+        description: Branch or tag to build
+        required: true
+        type: string
+      runner_os:
+        description: Runner operating system
+        required: true
+        default: ubuntu-latest
+        type: choice
+        options:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+      toolchain:
+        description: Toolchain preset prepared before the setup and build scripts
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - node
+          - python
+          - java17
+          - java21
+          - android
+          - dotnet
+          - rust
+          - go
+          - cpp
+      setup_b64:
+        description: Base64 encoded bash setup script
+        required: false
+        default: ''
+        type: string
+      build_b64:
+        description: Base64 encoded bash build script
+        required: true
+        type: string
+      artifact_b64:
+        description: Base64 encoded newline separated artifact paths relative to the repository root
+        required: false
+        default: ''
+        type: string
+      working_directory:
+        description: Working directory relative to the repository root
+        required: false
+        default: '.'
+        type: string
+      timeout_minutes:
+        description: Job timeout in minutes
+        required: false
+        default: '30'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: remote-build
+    runs-on: ${{ inputs.runner_os }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      TARGET_REF: ${{ inputs.target_ref }}
+      SETUP_B64: ${{ inputs.setup_b64 }}
+      BUILD_B64: ${{ inputs.build_b64 }}
+      ARTIFACT_B64: ${{ inputs.artifact_b64 }}
+      TARGET_WORKDIR: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout target repository
+        env:
+          TARGET_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          cd src
+          if [ -n "${TARGET_TOKEN:-}" ]; then
+            remote_url="https://x-access-token:${TARGET_TOKEN}@github.com/${TARGET_REPO}.git"
+          else
+            remote_url="https://github.com/${TARGET_REPO}.git"
+          fi
+          git init -q .
+          git remote add origin "$remote_url"
+          git fetch --depth 1 --no-tags origin "$TARGET_REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "target=${TARGET_REPO} ref=${TARGET_REF}"
+          git log -1 --format='commit %H%nsubject %s'
+
+      - name: Setup Node.js
+        if: inputs.toolchain == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Setup Python
+        if: inputs.toolchain == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Setup Java 17
+        if: inputs.toolchain == 'java17'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Java 21
+        if: inputs.toolchain == 'java21'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android (Java 17)
+        if: inputs.toolchain == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup .NET
+        if: inputs.toolchain == 'dotnet'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Rust
+        if: inputs.toolchain == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        if: inputs.toolchain == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Run setup script
+        if: inputs.setup_b64 != ''
+        working-directory: src
+        run: |
+          set -euo pipefail
+          decode_b64() {
+            local input="$1" output="$2"
+            if printf '%s' "$input" | base64 -d > "$output" 2>/dev/null; then return 0; fi
+            if printf '%s' "$input" | base64 -D > "$output" 2>/dev/null; then return 0; fi
+            printf '%s' "$input" | base64 --decode > "$output"
+          }
+          script="$PWD/.gab-setup.sh"
+          decode_b64 "$SETUP_B64" "$script"
+          tr -d '\r' < "$script" > "${script}.clean" && mv "${script}.clean" "$script"
+          echo "::group::setup script"
+          cat "$script"
+          echo "::endgroup::"
+          cd "${TARGET_WORKDIR:-.}"
+          bash "$script"
+
+      - name: Run build script
+        working-directory: src
+        run: |
+          set -euo pipefail
+          decode_b64() {
+            local input="$1" output="$2"
+            if printf '%s' "$input" | base64 -d > "$output" 2>/dev/null; then return 0; fi
+            if printf '%s' "$input" | base64 -D > "$output" 2>/dev/null; then return 0; fi
+            printf '%s' "$input" | base64 --decode > "$output"
+          }
+          script="$PWD/.gab-build.sh"
+          decode_b64 "$BUILD_B64" "$script"
+          tr -d '\r' < "$script" > "${script}.clean" && mv "${script}.clean" "$script"
+          echo "::group::build script"
+          cat "$script"
+          echo "::endgroup::"
+          cd "${TARGET_WORKDIR:-.}"
+          bash "$script"
+
+      - name: Resolve artifact paths
+        id: artifacts
+        if: inputs.artifact_b64 != ''
+        run: |
+          set -euo pipefail
+          decode_b64() {
+            local input="$1" output="$2"
+            if printf '%s' "$input" | base64 -d > "$output" 2>/dev/null; then return 0; fi
+            if printf '%s' "$input" | base64 -D > "$output" 2>/dev/null; then return 0; fi
+            printf '%s' "$input" | base64 --decode > "$output"
+          }
+          raw="$(mktemp)"
+          decode_b64 "$ARTIFACT_B64" "$raw"
+          tr -d '\r' < "$raw" > "${raw}.clean" && mv "${raw}.clean" "$raw"
+          resolved="$RUNNER_TEMP/gab-artifact-paths.txt"
+          : > "$resolved"
+          while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            case "$p" in
+              /*|[A-Za-z]:*) printf '%s\n' "$p" >> "$resolved" ;;
+              *) printf '%s\n' "$GITHUB_WORKSPACE/src/$p" >> "$resolved" ;;
+            esac
+          done < "$raw"
+          echo "--- artifact paths ---"
+          cat "$resolved"
+          {
+            echo 'paths<<__GAB_ARTIFACT_PATHS__'
+            cat "$resolved"
+            echo '__GAB_ARTIFACT_PATHS__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        if: inputs.artifact_b64 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ inputs.job_id }}
+          path: ${{ steps.artifacts.outputs.paths }}
+          if-no-files-found: error
